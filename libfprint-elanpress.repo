@@ -1,6 +1,6 @@
 [libfprint-elanpress]
-name=libfprint elanpress for Fedora 45 (x86_64)
-baseurl=https://raw.githubusercontent.com/iovcho/libfprint-elanpress/repo/45/x86_64
+name=libfprint elanpress for Fedora $releasever ($basearch)
+baseurl=https://raw.githubusercontent.com/iovcho/libfprint-elanpress/repo/$releasever/$basearch
 enabled=1
 # Built in public GitHub Actions and published unsigned.
 # Fedora's own repositories set gpgcheck=1.

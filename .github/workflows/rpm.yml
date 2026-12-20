@@ -23,17 +23,25 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       build: ${{ steps.upstream.outputs.build }}
+      releases: ${{ steps.upstream.outputs.releases }}
       commit: ${{ steps.upstream.outputs.commit }}
       short: ${{ steps.upstream.outputs.short }}
       stamp: ${{ steps.upstream.outputs.stamp }}
       version: ${{ steps.upstream.outputs.version }}
     steps:
+      - name: Checkout packaging
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
       - name: Compare with the last built commit
         id: upstream
         env:
           EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
+          mapfile -t supported < <(grep -E '^[0-9]+$' fedora-releases)
+          test "${#supported[@]}" -gt 0
           git clone --depth 1 --branch elanpress "$UPSTREAM" upstream
           sha=$(git -C upstream rev-parse HEAD)
           short=$(git -C upstream rev-parse --short=7 HEAD)
@@ -41,23 +49,34 @@ jobs:
           stamp=$(date -u -d "@${committed}" +%Y%m%d%H%M%S)
           version=$(sed -n "s/^[[:space:]]*version:[[:space:]]*'\([^']*\)'.*/\1/p" upstream/meson.build | head -1)
           test -n "$version"
-          last=""
-          http=$(curl -sS -o built-commit -w '%{http_code}' \
-            "https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/repo/built-commit" || true)
-          if [ "$http" = "200" ]; then
-            last=$(tr -d '[:space:]' < built-commit)
-          fi
           echo "upstream ${sha}"
-          echo "last     ${last:-<none>}"
           echo "version  ${version}"
-          echo "release  1.${stamp}git${short}"
+          need=()
+          for release in "${supported[@]}"; do
+            last=""
+            http=$(curl -sS -o "built-${release}" -w '%{http_code}' \
+              "https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/repo/built/${release}" || true)
+            if [ "$http" = "200" ]; then
+              last=$(tr -d '[:space:]' < "built-${release}")
+            fi
+            echo "fedora ${release} last ${last:-<none>}"
+            if [ "$EVENT_NAME" = "schedule" ] && [ "$sha" = "$last" ]; then
+              echo "fedora ${release} is unchanged"
+            else
+              need+=("$release")
+            fi
+          done
           build=true
-          if [ "$EVENT_NAME" = "schedule" ] && [ "$sha" = "$last" ]; then
+          if [ "${#need[@]}" -eq 0 ]; then
             build=false
-            echo "elanpress is unchanged; skipping the RPM build"
+            need=("${supported[@]}")
+            echo "elanpress is unchanged for every supported Fedora release; skipping the RPM build"
           fi
+          releases=$(printf '%s\n' "${need[@]}" | jq -R . | jq -sc .)
+          echo "releases ${releases}"
           {
             echo "build=${build}"
+            echo "releases=${releases}"
             echo "commit=${sha}"
             echo "short=${short}"
             echo "stamp=${stamp}"
@@ -65,16 +84,21 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
   rpm:
-    name: Build on Fedora 45
+    name: Build on Fedora ${{ matrix.fedora }}
     needs: check
     if: needs.check.outputs.build == 'true'
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        fedora: ${{ fromJSON(needs.check.outputs.releases) }}
     container:
-      image: fedora:45
+      image: fedora:${{ matrix.fedora }}
     defaults:
       run:
         shell: bash
     env:
+      FEDORA_RELEASE: ${{ matrix.fedora }}
       ELANPRESS_COMMIT: ${{ needs.check.outputs.commit }}
       ELANPRESS_STAMP: ${{ needs.check.outputs.stamp }}
       ELANPRESS_SHORT: ${{ needs.check.outputs.short }}
@@ -121,9 +145,9 @@ jobs:
           test "${#rpm[@]}" -eq 1
           evr=$(rpm -qp --queryformat '%{EPOCH}:%{NAME}-%{VERSION}-%{RELEASE}' "${rpm[0]}")
           echo "$evr"
-          expected="1:libfprint-${ELANPRESS_VERSION}-2.${ELANPRESS_STAMP}git${ELANPRESS_SHORT}"
+          expected="1:libfprint-${ELANPRESS_VERSION}-2.${ELANPRESS_STAMP}git${ELANPRESS_SHORT}.fc${FEDORA_RELEASE}"
           case "$evr" in
-            "$expected"*) ;;
+            "$expected") ;;
             *) echo "unexpected EVR: $evr" >&2; exit 1 ;;
           esac
           changelog=$(mktemp)
@@ -131,7 +155,7 @@ jobs:
             echo "cannot read changelog" >&2
             exit 1
           fi
-          if grep -q '@' "$changelog"; then
+          if grep -E -q '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}' "$changelog"; then
             echo "changelog must not contain an email address" >&2
             exit 1
           fi
@@ -142,13 +166,13 @@ jobs:
           test -f "$work/usr/lib/udev/rules.d/70-libfprint-2.rules"
           test -f "$work/usr/lib/udev/hwdb.d/60-autosuspend-libfprint-2.hwdb"
           mkdir -p dist
-          cp "${rpm[0]}" dist/libfprint-elanpress.fc45.x86_64.rpm
+          cp "${rpm[0]}" "dist/libfprint-elanpress.fc${FEDORA_RELEASE}.x86_64.rpm"
           cp "${rpm[0]}" "dist/$(basename "${rpm[0]}")"
 
       - name: Upload RPM
         uses: actions/upload-artifact@v7
         with:
-          name: libfprint-elanpress-fc45
+          name: libfprint-elanpress-fc${{ matrix.fedora }}
           path: dist/*.rpm
           if-no-files-found: error
 
@@ -162,78 +186,91 @@ jobs:
     env:
       ELANPRESS_COMMIT: ${{ needs.check.outputs.commit }}
       ELANPRESS_SHORT: ${{ needs.check.outputs.short }}
+      RELEASES: ${{ needs.check.outputs.releases }}
     steps:
-      - name: Download RPM
+      - name: Checkout packaging
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Download RPMs
         uses: actions/download-artifact@v8
         with:
-          name: libfprint-elanpress-fc45
-          path: dist
+          pattern: libfprint-elanpress-fc*
+          path: artifacts
 
-      - name: Publish GitHub release
+      - name: Publish GitHub releases
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y rpm
-          tag=fc45
-          notes=$(cat <<EOF
-          Fedora 45 x86_64 builds of [filip-rs/libfprint](https://github.com/filip-rs/libfprint) \`elanpress\`.
+          mapfile -t releases < <(printf '%s\n' "$RELEASES" | jq -r '.[]')
+          for fedora in "${releases[@]}"; do
+            tag="fc${fedora}"
+            dist="artifacts/libfprint-elanpress-fc${fedora}"
+            test -d "$dist"
+            notes=$(cat <<EOF
+          Fedora ${fedora} x86_64 builds of [filip-rs/libfprint](https://github.com/filip-rs/libfprint) \`elanpress\`.
 
           Latest commit: \`${ELANPRESS_COMMIT}\`.
 
           Older RPMs stay attached to this release and in the dnf repository, so \`dnf downgrade libfprint\` can select one. Install, upgrade, downgrade, and the return to Fedora's package are described in the repository README.
           EOF
-          )
-          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            mkdir -p old-assets
-            gh release download "$tag" --repo "$GITHUB_REPOSITORY" --dir old-assets --pattern '*.rpm' || true
-            shopt -s nullglob
-            for asset in old-assets/*.rpm; do
-              changelog=$(mktemp)
-              if ! rpm -qp --changelog "$asset" > "$changelog"; then
-                echo "cannot read changelog of $(basename "$asset")" >&2
-                exit 1
-              fi
-              if grep -E -q '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}' "$changelog"; then
-                gh release delete-asset "$tag" "$(basename "$asset")" --repo "$GITHUB_REPOSITORY" --yes
-              fi
-              rm -f "$changelog"
-            done
-            gh release upload "$tag" dist/*.rpm --repo "$GITHUB_REPOSITORY" --clobber
-            gh release edit "$tag" --repo "$GITHUB_REPOSITORY" \
-              --title "Fedora 45 (${ELANPRESS_SHORT})" \
-              --notes "$notes" \
-              --latest
-          else
-            gh release create "$tag" dist/*.rpm \
-              --repo "$GITHUB_REPOSITORY" \
-              --title "Fedora 45 (${ELANPRESS_SHORT})" \
-              --notes "$notes" \
-              --latest
-          fi
+            )
+            if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              rm -rf old-assets
+              mkdir -p old-assets
+              gh release download "$tag" --repo "$GITHUB_REPOSITORY" --dir old-assets --pattern '*.rpm' || true
+              shopt -s nullglob
+              for asset in old-assets/*.rpm; do
+                changelog=$(mktemp)
+                if ! rpm -qp --changelog "$asset" > "$changelog"; then
+                  echo "cannot read changelog of $(basename "$asset")" >&2
+                  exit 1
+                fi
+                if grep -E -q '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}' "$changelog"; then
+                  gh release delete-asset "$tag" "$(basename "$asset")" --repo "$GITHUB_REPOSITORY" --yes
+                fi
+                rm -f "$changelog"
+              done
+              gh release upload "$tag" "$dist"/*.rpm --repo "$GITHUB_REPOSITORY" --clobber
+              gh release edit "$tag" --repo "$GITHUB_REPOSITORY" \
+                --title "Fedora ${fedora} (${ELANPRESS_SHORT})" \
+                --notes "$notes"
+            else
+              gh release create "$tag" "$dist"/*.rpm \
+                --repo "$GITHUB_REPOSITORY" \
+                --title "Fedora ${fedora} (${ELANPRESS_SHORT})" \
+                --notes "$notes"
+            fi
+          done
 
       - name: Publish dnf repository branch
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y createrepo-c rpm
+          mapfile -t releases < <(printf '%s\n' "$RELEASES" | jq -r '.[]')
           rm -rf repo-publish
-          mkdir -p repo-publish/44/x86_64 repo-publish/45/x86_64
+          mkdir -p repo-publish/built
           git clone "https://github.com/${GITHUB_REPOSITORY}.git" repo-git
           cd repo-git
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          kept44=0
           if git ls-remote --exit-code --heads origin repo; then
             git checkout repo
             shopt -s nullglob
-            before44=0
-            for asset in 44/x86_64/*.rpm; do
-              before44=$((before44 + 1))
-            done
-            for release in 44 45; do
-              for asset in "$release"/x86_64/*.rpm; do
+            for dir in [0-9]*/x86_64; do
+              release=${dir%%/*}
+              mkdir -p "../repo-publish/${release}/x86_64"
+              before=0
+              kept=0
+              for asset in "$dir"/*.rpm; do
+                before=$((before + 1))
                 changelog=$(mktemp)
                 if ! rpm -qp --changelog "$asset" > "$changelog"; then
                   echo "cannot read changelog of $(basename "$asset")" >&2
@@ -245,28 +282,35 @@ jobs:
                   continue
                 fi
                 rm -f "$changelog"
-                cp "$asset" "../repo-publish/$release/x86_64/"
-                if [ "$release" = 44 ]; then
-                  kept44=$((kept44 + 1))
-                fi
+                cp "$asset" "../repo-publish/${release}/x86_64/"
+                kept=$((kept + 1))
               done
+              if [ "$before" -gt 0 ] && [ "$kept" -eq 0 ]; then
+                echo "refusing to drop the Fedora ${release} repository" >&2
+                exit 1
+              fi
             done
-            if [ "$before44" -gt 0 ] && [ "$kept44" -eq 0 ]; then
-              echo "refusing to drop the Fedora 44 repository" >&2
-              exit 1
+            if [ -d built ]; then
+              cp -a built/. ../repo-publish/built/
             fi
             find . -mindepth 1 -maxdepth 1 ! -name '.git' -exec rm -rf {} +
           else
             git checkout --orphan repo
             git rm -rf . || true
           fi
-          cp ../dist/libfprint-[0-9]*.rpm ../repo-publish/45/x86_64/
-          if [ "$kept44" -gt 0 ]; then
-            createrepo_c ../repo-publish/44/x86_64
-          else
-            rmdir ../repo-publish/44/x86_64 ../repo-publish/44
-          fi
-          createrepo_c ../repo-publish/45/x86_64
+          for fedora in "${releases[@]}"; do
+            mkdir -p "../repo-publish/${fedora}/x86_64"
+            cp "../artifacts/libfprint-elanpress-fc${fedora}"/libfprint-[0-9]*.rpm \
+              "../repo-publish/${fedora}/x86_64/"
+            createrepo_c "../repo-publish/${fedora}/x86_64"
+            printf '%s\n' "$ELANPRESS_COMMIT" > "../repo-publish/built/${fedora}"
+          done
+          shopt -s nullglob
+          for dir in ../repo-publish/[0-9]*/x86_64; do
+            if [ ! -f "$dir/repodata/repomd.xml" ]; then
+              createrepo_c "$dir"
+            fi
+          done
           printf '%s\n' "$ELANPRESS_COMMIT" > ../repo-publish/built-commit
           cp -a ../repo-publish/. .
           git add -A
@@ -274,7 +318,7 @@ jobs:
             echo "repository metadata unchanged"
             exit 0
           fi
-          git commit -m "Update Fedora 45 libfprint elanpress repository"
+          git commit -m "Update libfprint elanpress repositories"
           auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
           git -c http.extraheader="AUTHORIZATION: basic ${auth}" push origin HEAD:repo
           unset auth

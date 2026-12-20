@@ -1,0 +1,6 @@
+# Fedora releases that still receive new elanpress builds.
+# Add a version when packaging for it starts.
+# Remove a version after that Fedora release reaches end of life.
+# Packages already published for a removed version stay in the repository.
+44
+45
