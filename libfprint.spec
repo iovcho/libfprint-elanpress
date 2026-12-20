@@ -71,6 +71,9 @@ Older builds stay in the repository for dnf downgrade.
 %{_datadir}/metainfo/org.freedesktop.libfprint.metainfo.xml
 
 %changelog
+* Sun Dec 20 2026 Yovcho Yovchev - 1:1.94.10-2
+- Build for Fedora 45.
+
 * Fri Oct 30 2026 Yovcho Yovchev - 1:1.94.10-2
 - Track the elanpress branch. The release carries the commit time and a short SHA.
 - Keep older builds in the repository for dnf downgrade.
